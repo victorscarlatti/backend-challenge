@@ -10,6 +10,43 @@ Não esperamos perfeição — esperamos raciocínio claro, código limpo e deci
 
 ---
 
+## Setup local
+
+### Pré-requisitos
+
+- Bun 1.x
+- Docker com Docker Compose
+
+### Executar a infraestrutura e a aplicação
+
+```bash
+docker compose up --build
+```
+
+Esse comando inicia o PostgreSQL, o LocalStack com as filas SQS FIFO e a aplicação NestJS, que escuta em `http://localhost:3000`. Os endpoints serão adicionados nas próximas etapas.
+
+Para executar a aplicação fora do Docker durante o desenvolvimento:
+
+```bash
+bun install
+docker compose up -d postgres localstack
+bun run start:dev
+```
+
+Comandos de validação:
+
+```bash
+bun run typecheck
+bun run build
+bun test
+```
+
+Copie `.env.example` para `.env` para personalizar as portas e credenciais locais. Para parar os serviços, use `docker compose down`; para também remover os dados persistidos dos containers, use `docker compose down -v`.
+
+Este scaffold ainda não contém regras de negócio nem migrations de domínio. Elas serão adicionadas nas próximas etapas.
+
+---
+
 ## 1. Visão geral
 
 Construa um serviço financeiro distribuído que processe transações de apostas recebidas de múltiplos provedores de jogos.
