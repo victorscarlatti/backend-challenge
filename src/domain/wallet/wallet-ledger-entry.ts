@@ -46,8 +46,8 @@ export class WalletLedgerEntry {
     if (props.balanceBefore.isNegative() || props.balanceAfter.isNegative()) {
       throw new InvalidLedgerEntryError('Ledger balances cannot be negative');
     }
-    if (props.money.isNegative()) {
-      throw new InvalidLedgerEntryError('Ledger movement amount cannot be negative');
+    if (!props.money.isPositive()) {
+      throw new InvalidLedgerEntryError('Ledger movement amount must be greater than zero');
     }
     if (
       props.money.currency !== props.balanceBefore.currency

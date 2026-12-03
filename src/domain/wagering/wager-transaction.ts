@@ -42,6 +42,9 @@ export interface WagerTransactionState extends Omit<CreateWagerTransactionProps,
   referenceTransactionId?: string;
   failureCode?: FailureCode;
   processedAt?: Date;
+  referenceAttempts?: number;
+  nextReferenceAttemptAt?: Date;
+  referenceExpiresAt?: Date;
 }
 
 export class WagerTransaction {
@@ -63,6 +66,9 @@ export class WagerTransaction {
     private _referenceTransactionId: string | undefined,
     private _failureCode: FailureCode | undefined,
     private _processedAtTimestamp: number | undefined,
+    private readonly referenceAttemptsCount: number,
+    private readonly nextReferenceAttemptAtTimestamp: number | undefined,
+    private readonly referenceExpiresAtTimestamp: number | undefined,
   ) { }
 
   static create(props: CreateWagerTransactionProps): WagerTransaction {
@@ -97,6 +103,9 @@ export class WagerTransaction {
       state.referenceTransactionId,
       state.failureCode,
       state.processedAt?.getTime(),
+      state.referenceAttempts ?? 0,
+      state.nextReferenceAttemptAt?.getTime(),
+      state.referenceExpiresAt?.getTime(),
     );
     return transaction;
   }
@@ -121,6 +130,22 @@ export class WagerTransaction {
     return this._processedAtTimestamp === undefined
       ? undefined
       : new Date(this._processedAtTimestamp);
+  }
+
+  get referenceAttempts(): number {
+    return this.referenceAttemptsCount;
+  }
+
+  get nextReferenceAttemptAt(): Date | undefined {
+    return this.nextReferenceAttemptAtTimestamp === undefined
+      ? undefined
+      : new Date(this.nextReferenceAttemptAtTimestamp);
+  }
+
+  get referenceExpiresAt(): Date | undefined {
+    return this.referenceExpiresAtTimestamp === undefined
+      ? undefined
+      : new Date(this.referenceExpiresAtTimestamp);
   }
 
   markProcessed(referenceTransactionId: string | undefined, at: Date): void {
@@ -229,6 +254,9 @@ export class WagerTransaction {
       createdAt.getTime(),
       status,
       undefined,
+      undefined,
+      undefined,
+      0,
       undefined,
       undefined,
     );

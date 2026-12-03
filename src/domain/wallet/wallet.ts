@@ -101,7 +101,7 @@ export class Wallet {
 
   debit(props: WalletMovementProps): WalletMovement {
     this.assertSameCurrency(props.money);
-    this.assertNonNegativeAmount(props.money);
+    this.assertPositiveAmount(props.money);
     if (this._balance.isLessThan(props.money)) {
       throw new InsufficientFundsError();
     }
@@ -110,7 +110,7 @@ export class Wallet {
 
   credit(props: WalletMovementProps): WalletMovement {
     this.assertSameCurrency(props.money);
-    this.assertNonNegativeAmount(props.money);
+    this.assertPositiveAmount(props.money);
     return this.applyMovement(props, LedgerDirection.CREDIT);
   }
 
@@ -147,9 +147,9 @@ export class Wallet {
     }
   }
 
-  private assertNonNegativeAmount(money: Money): void {
-    if (money.isNegative()) {
-      throw new InvalidWalletError('Wallet movement amount cannot be negative');
+  private assertPositiveAmount(money: Money): void {
+    if (!money.isPositive()) {
+      throw new InvalidWalletError('Wallet movement amount must be greater than zero');
     }
   }
 

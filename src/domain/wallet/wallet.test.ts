@@ -107,18 +107,18 @@ describe('Wallet', () => {
     })).toThrow(MoneyCurrencyMismatchError);
   });
 
-  test('does not increment version for a zero-value movement', () => {
+  test('rejects a zero-value movement because ledger entries require a positive amount', () => {
     const wallet = Wallet.open({
       id: 'wallet-1',
       playerId: 'player-1',
       initialBalance: money('5.00'),
     });
-    const result = wallet.credit({
+    expect(() => wallet.credit({
       money: money('0.00'),
       transactionId: 'transaction-1',
       ledgerEntryId: 'entry-1',
-    });
-    expect(result.balance.toString()).toBe('5.00');
+    })).toThrow(InvalidWalletError);
+    expect(wallet.balance.toString()).toBe('5.00');
     expect(wallet.version).toBe(1);
   });
 });

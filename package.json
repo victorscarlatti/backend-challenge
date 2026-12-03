@@ -8,7 +8,10 @@
     "start:dev": "bun --watch src/main.ts",
     "start:prod": "bun dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "bun test"
+    "test": "bun test",
+    "migration:up": "mikro-orm migration:up --config ./src/infrastructure/persistence/mikro-orm.config.ts",
+    "migration:down": "mikro-orm migration:down --config ./src/infrastructure/persistence/mikro-orm.config.ts",
+    "migration:list": "mikro-orm migration:list --config ./src/infrastructure/persistence/mikro-orm.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.0.0",
@@ -25,8 +28,15 @@
     "rxjs": "7.8.2"
   },
   "devDependencies": {
+    "@mikro-orm/cli": "6.4.16",
     "@types/bun": "^1.4.5",
     "@types/node": "22.15.30",
     "typescript": "5.8.3"
+  },
+  "mikro-orm": {
+    "configPaths": [
+      "./src/infrastructure/persistence/mikro-orm.config.ts"
+    ],
+    "useTsNode": false
   }
 }

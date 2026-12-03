@@ -1,4 +1,5 @@
 import { defineConfig, PostgreSqlDriver } from '@mikro-orm/postgresql';
+import { entities } from './entities';
 
 const ormConfig = defineConfig({
   driver: PostgreSqlDriver,
@@ -7,7 +8,7 @@ const ormConfig = defineConfig({
   dbName: process.env.POSTGRES_DB ?? 'wagering',
   user: process.env.POSTGRES_USER ?? 'wagering',
   password: process.env.POSTGRES_PASSWORD ?? 'wagering',
-  entities: [],
+  entities,
   migrations: {
     path: './dist/infrastructure/persistence/migrations',
     pathTs: './src/infrastructure/persistence/migrations',
