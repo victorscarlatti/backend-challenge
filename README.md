@@ -8,6 +8,8 @@ Este desafio é a porta de entrada para fazer parte desse time. Ele foi desenhad
 
 Não esperamos perfeição — esperamos raciocínio claro, código limpo e decisões justificadas. Mostre como você pensa e como você constrói.
 
+> **Status:** os requisitos obrigatórios do desafio estão implementados. Decisões de concorrência, filas, retry, observabilidade e cobertura de testes estão registradas em [ARCHITECTURE.md](./ARCHITECTURE.md). Autenticação foi intencionalmente deixada fora do escopo, conforme a seção 2.
+
 ---
 
 ## Setup local
@@ -19,10 +21,10 @@ Não esperamos perfeição — esperamos raciocínio claro, código limpo e deci
 
 ### Executar a infraestrutura e a aplicação
 
-Inicie PostgreSQL/LocalStack e aplique as migrations antes de iniciar a aplicação:
+Inicie PostgreSQL e LocalStack, aplique as migrations e inicie a aplicação:
 
 ```bash
-docker compose up -d postgres localstack
+docker compose up -d --build postgres localstack
 bun install
 bun run migration:up
 bun run start:dev
@@ -31,7 +33,7 @@ bun run start:dev
 Para executar todos os serviços em containers, aplique as migrations no host e então inicie o Compose:
 
 ```bash
-docker compose up -d postgres localstack
+docker compose up -d --build postgres localstack
 bun run migration:up
 docker compose up --build app
 ```
@@ -44,15 +46,26 @@ bun run build
 bun test
 ```
 
-O teste concorrente de integração usa PostgreSQL real. Com o serviço `postgres` em execução, habilite-o com:
+Os testes de integração usam PostgreSQL e, quando aplicável, LocalStack reais. Com os serviços em execução, habilite todas as suites com:
 
-```bash
-RUN_POSTGRES_INTEGRATION=1 bun test
+```powershell
+$env:RUN_POSTGRES_INTEGRATION = "1"
+$env:RUN_SQS_INTEGRATION = "1"
+$env:SQS_ENDPOINT = "http://localhost:4566"
+bun test
 ```
 
-Copie `.env.example` para `.env` para personalizar as portas e credenciais locais. Para parar os serviços, use `docker compose down`; para também remover os dados persistidos dos containers, use `docker compose down -v`.
+O worker de requisições consome `wager-requests.fifo` e envia mensagens inválidas para `wager-requests-dlq.fifo`. O publisher de outbox publica eventos em `wager-transactions.fifo`. São filas separadas para não misturar comandos de entrada com eventos de integração. O LocalStack as cria durante a inicialização.
 
-As rotas implementadas incluem `POST /wallets`, `GET /wallets/:id`, `POST /wagering/transactions` e `GET /wagering/transactions/:id`.
+O worker de referências pendentes usa backoff exponencial, até 5 tentativas, TTL de 24 horas, atraso inicial de 1 segundo e teto de 5 minutos. Os intervalos, lotes e política de retry são configuráveis pelas variáveis em `.env.example`. URLs alternativas podem ser configuradas com `OUTBOX_QUEUE_URL`, `WAGER_REQUEST_QUEUE_URL` e `WAGER_REQUEST_DLQ_URL`. `SQS_ENDPOINT` aponta para o LocalStack no host; no Compose, o endpoint interno é `http://localstack:4566`.
+
+Copie `.env.example` para `.env` para personalizar portas, credenciais e políticas de retry. Para parar os serviços, use `docker compose down`; para também remover os dados persistidos, use `docker compose down -v`.
+
+Rotas: `POST /wallets`, `GET /wallets/:id`, `GET /wallets/:id/ledger`, `POST /wallets/:id/reconciliation`, `POST /wagering/transactions`, `GET /wagering/transactions/:id`, `GET /providers/:providerId/wagering/transactions/:externalTransactionId`, `GET /health/live`, `GET /health/ready` e `GET /metrics`.
+
+### Estado atual
+
+O projeto inclui processamento HTTP e SQS, Inbox/Outbox transacionais, retry de referências fora de ordem, consultas e reconciliação, health checks, métricas Prometheus e logs JSON. A suite de integração inclui PostgreSQL e LocalStack; execute os comandos acima antes da entrega.
 
 ---
 

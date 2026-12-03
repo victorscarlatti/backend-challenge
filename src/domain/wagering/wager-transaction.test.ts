@@ -112,6 +112,19 @@ describe('WagerTransaction state transitions', () => {
     expect(failed.status).toBe(Status.FAILED);
   });
 
+  test('tracks retry attempts only while waiting for a reference', () => {
+    const pending = create(Kind.REFUND, 'bet-1');
+    expect(() => pending.recordReferenceAttempt(new Date())).toThrow(InvalidTransactionStateError);
+
+    pending.markPendingReference();
+    const nextAttemptAt = new Date('2026-01-01T00:00:01.000Z');
+    pending.recordReferenceAttempt(nextAttemptAt);
+    expect(pending.referenceAttempts).toBe(1);
+    expect(pending.nextReferenceAttemptAt).toEqual(nextAttemptAt);
+    expect(() => pending.recordReferenceAttempt(new Date(Number.NaN)))
+      .toThrow(InvalidWagerTransactionError);
+  });
+
   test('rejects invalid nonterminal transitions', () => {
     expect(() => create().markPendingReference()).toThrow(InvalidTransactionStateError);
     const pendingReference = create(Kind.REFUND, 'bet-1');

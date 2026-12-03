@@ -18,10 +18,10 @@ import { InvalidWagerSubmissionError } from '../../application/errors';
 import { isDatabaseUnavailable } from '../../application/database-errors';
 import {
   GetWagerTransactionUseCase,
-  WagerTransactionDetails,
 } from '../../application/wallet-use-cases';
 import { SubmitWagerTransactionUseCase } from '../../application/submit-wager-transaction.use-case';
 import { WagerTransactionStatus } from '../../domain/wagering/wager-transaction';
+import { serializeTransaction } from './wagering-serializer';
 
 @Controller('wagering')
 export class WageringController {
@@ -42,8 +42,11 @@ export class WageringController {
 
     try {
       const result = await this.submitWagerTransaction.execute(idempotencyKey, body);
-      if ('type' in result) {
+      if ('type' in result && result.type === 'IDEMPOTENCY_CONFLICT') {
         throw new ConflictException({ message: 'Idempotency key was already used with a different payload' });
+      }
+      if ('type' in result) {
+        throw new Error(`Unexpected submission result: ${result.type}`);
       }
 
       switch (result.status) {
@@ -84,28 +87,7 @@ export class WageringController {
       throw error;
     }
   }
-}
 
-function serializeTransaction(details: WagerTransactionDetails): Record<string, unknown> {
-  const transaction = details.transaction;
-  return {
-    transactionId: transaction.id,
-    providerId: transaction.providerId,
-    externalTransactionId: transaction.externalTransactionId,
-    playerId: transaction.playerId,
-    walletId: transaction.walletId,
-    roundId: transaction.roundId,
-    gameId: transaction.gameId,
-    kind: transaction.kind,
-    money: transaction.money.toJSON(),
-    status: transaction.status,
-    referenceExternalTransactionId: transaction.referenceExternalTransactionId ?? null,
-    referenceTransactionId: transaction.referenceTransactionId ?? null,
-    failureCode: transaction.failureCode ?? null,
-    balance: details.balanceAfter,
-    createdAt: transaction.createdAt.toISOString(),
-    processedAt: transaction.processedAt?.toISOString() ?? null,
-  };
 }
 
 function assertUuid(value: string, label: string): void {

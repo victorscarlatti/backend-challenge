@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EntityManager } from '@mikro-orm/core';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   WagerTransactionProcessed,
   WalletBalanceChanged,
@@ -10,6 +10,8 @@ import { Money } from '../domain/money/money';
 import { WagerTransaction } from '../domain/wagering/wager-transaction';
 import { LedgerDirection, WalletLedgerEntry } from '../domain/wallet/wallet-ledger-entry';
 import { Wallet } from '../domain/wallet/wallet';
+import { InvalidLedgerQueryError } from './errors';
+import { MetricsService } from '../infrastructure/observability/metrics.service';
 import {
   OutboxMessageEntity,
   WalletEntity,
@@ -187,6 +189,223 @@ export class GetWagerTransactionUseCase {
   }
 }
 
+export interface WalletLedgerPage {
+  walletId: string;
+  entries: Array<{
+    id: string;
+    transactionId: string;
+    direction: LedgerDirection;
+    money: ReturnType<Money['toJSON']>;
+    balanceBefore: ReturnType<Money['toJSON']>;
+    balanceAfter: ReturnType<Money['toJSON']>;
+    createdAt: string;
+  }>;
+  nextCursor: string | null;
+}
+
+interface WalletLedgerRow {
+  id: string;
+  transaction_id: string;
+  direction: LedgerDirection;
+  amount: string;
+  currency: string;
+  balance_before: string;
+  balance_after: string;
+  created_at: Date | string;
+}
+
+@Injectable()
+export class GetWalletLedgerUseCase {
+  constructor(
+    @Inject(EntityManager)
+    private readonly entityManager: EntityManager,
+  ) { }
+
+  async execute(walletId: string, cursor?: string, limit = 50): Promise<WalletLedgerPage | null> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new InvalidLedgerQueryError('limit must be an integer between 1 and 100');
+    }
+    const wallet = await this.entityManager.findOne(WalletEntity, { id: walletId });
+    if (!wallet) {
+      return null;
+    }
+    const decoded = cursor === undefined ? undefined : decodeLedgerCursor(cursor);
+    const cursorClause = decoded === undefined
+      ? ''
+      : 'AND (created_at, id) < (?, ?)';
+    const parameters: unknown[] = [walletId];
+    if (decoded !== undefined) {
+      parameters.push(decoded.createdAt, decoded.id);
+    }
+    parameters.push(limit + 1);
+    const rows = await queryRows<WalletLedgerRow>(
+      this.entityManager,
+      `SELECT id, transaction_id, direction, amount::text AS amount, currency,
+        balance_before::text AS balance_before, balance_after::text AS balance_after, created_at
+      FROM wallet_ledger_entries
+      WHERE wallet_id = ? ${cursorClause}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?`,
+      parameters,
+    );
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const lastRow = pageRows[pageRows.length - 1];
+    return {
+      walletId,
+      entries: pageRows.map((row) => {
+        const currency = row.currency.trim();
+        return {
+          id: row.id,
+          transactionId: row.transaction_id,
+          direction: row.direction,
+          money: Money.from({ amount: row.amount, currency }).toJSON(),
+          balanceBefore: Money.from({ amount: row.balance_before, currency }).toJSON(),
+          balanceAfter: Money.from({ amount: row.balance_after, currency }).toJSON(),
+          createdAt: toDate(row.created_at).toISOString(),
+        };
+      }),
+      nextCursor: hasMore && lastRow
+        ? encodeLedgerCursor({ createdAt: toDate(lastRow.created_at).toISOString(), id: lastRow.id })
+        : null,
+    };
+  }
+}
+
+@Injectable()
+export class GetWagerTransactionByProviderUseCase {
+  constructor(
+    @Inject(EntityManager)
+    private readonly entityManager: EntityManager,
+  ) { }
+
+  async execute(
+    providerId: string,
+    externalTransactionId: string,
+  ): Promise<WagerTransactionDetails | null> {
+    const entity = await this.entityManager.findOne(
+      WagerTransactionEntity,
+      { providerId, externalTransactionId },
+      { populate: ['wallet', 'referenceTransaction'] },
+    );
+    if (!entity) {
+      return null;
+    }
+    return {
+      transaction: entity.toDomain(),
+      balanceAfter: entity.balanceAfterAmount === null
+        ? null
+        : Money.from({
+          amount: entity.balanceAfterAmount,
+          currency: entity.currency.trim(),
+        }).toJSON(),
+    };
+  }
+}
+
+export interface WalletReconciliation {
+  walletId: string;
+  storedBalance: ReturnType<Money['toJSON']>;
+  calculatedBalance: ReturnType<Money['toJSON']>;
+  difference: ReturnType<Money['toJSON']>;
+  consistent: boolean;
+  checkedEntries: number;
+}
+
+interface ReconciliationRow {
+  wallet_id: string;
+  stored_balance: string;
+  currency: string;
+  ledger_id: string | null;
+  direction: LedgerDirection | null;
+  amount: string | null;
+  balance_before: string | null;
+  balance_after: string | null;
+}
+
+@Injectable()
+export class ReconcileWalletUseCase {
+  private readonly logger = new Logger(ReconcileWalletUseCase.name);
+
+  constructor(
+    @Inject(EntityManager)
+    private readonly entityManager: EntityManager,
+    @Optional()
+    private readonly metrics?: MetricsService,
+  ) { }
+
+  async execute(walletId: string): Promise<WalletReconciliation | null> {
+    const rows = await queryRows<ReconciliationRow>(
+      this.entityManager,
+      `SELECT w.id AS wallet_id, w.balance::text AS stored_balance, w.currency,
+        l.id AS ledger_id, l.direction, l.amount::text AS amount,
+        l.balance_before::text AS balance_before, l.balance_after::text AS balance_after
+      FROM wallets w
+      LEFT JOIN wallet_ledger_entries l ON l.wallet_id = w.id
+      WHERE w.id = ?
+      ORDER BY l.created_at ASC NULLS FIRST, l.id ASC NULLS FIRST`,
+      [walletId],
+    );
+    const first = rows[0];
+    if (!first) {
+      return null;
+    }
+    const currency = first.currency.trim();
+    const storedBalance = Money.from({ amount: first.stored_balance, currency });
+    let calculatedBalance = Money.zero(currency);
+    let consistent = true;
+    let checkedEntries = 0;
+    for (const row of rows) {
+      if (row.ledger_id === null) {
+        continue;
+      }
+      if (
+        row.direction === null
+        || row.amount === null
+        || row.balance_before === null
+        || row.balance_after === null
+      ) {
+        throw new Error(`Ledger row ${row.ledger_id} has incomplete persisted values`);
+      }
+      const amount = Money.from({ amount: row.amount, currency });
+      const before = Money.from({ amount: row.balance_before, currency });
+      const after = Money.from({ amount: row.balance_after, currency });
+      if (!calculatedBalance.equals(before)) {
+        consistent = false;
+      }
+      calculatedBalance = row.direction === LedgerDirection.CREDIT
+        ? calculatedBalance.add(amount)
+        : calculatedBalance.subtract(amount);
+      if (!calculatedBalance.equals(after)) {
+        consistent = false;
+      }
+      checkedEntries += 1;
+    }
+    if (!calculatedBalance.equals(storedBalance)) {
+      consistent = false;
+    }
+    const result = {
+      walletId,
+      storedBalance: storedBalance.toJSON(),
+      calculatedBalance: calculatedBalance.toJSON(),
+      difference: calculatedBalance.subtract(storedBalance).toJSON(),
+      consistent,
+      checkedEntries,
+    };
+    this.metrics?.increment('wallet_reconciliations_total', {
+      result: consistent ? 'consistent' : 'inconsistent',
+    });
+    if (!consistent) {
+      this.logger.error(JSON.stringify({
+        event: 'wallet_reconciliation_mismatch',
+        walletId,
+        checkedEntries,
+      }));
+    }
+    return result;
+  }
+}
+
 function validateWalletRequest(body: unknown): {
   playerId: string;
   initialBalance: Money;
@@ -228,4 +447,56 @@ function validateWalletRequest(body: unknown): {
       error instanceof Error ? error.message : 'initialBalance is invalid',
     );
   }
+}
+
+function decodeLedgerCursor(cursor: string): { createdAt: Date; id: string } {
+  try {
+    if (cursor.length === 0 || cursor.length > 512 || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
+      throw new Error('invalid cursor encoding');
+    }
+    const value: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Error('not an object');
+    }
+    const record = value as Record<string, unknown>;
+    if (
+      typeof record.createdAt !== 'string'
+      || !Number.isFinite(Date.parse(record.createdAt))
+      || typeof record.id !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.id)
+    ) {
+      throw new Error('invalid cursor fields');
+    }
+    return { createdAt: new Date(record.createdAt), id: record.id };
+  } catch {
+    throw new InvalidLedgerQueryError('cursor is invalid');
+  }
+}
+
+function encodeLedgerCursor(value: { createdAt: string; id: string }): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64url');
+}
+
+async function queryRows<T>(
+  entityManager: EntityManager,
+  query: string,
+  parameters: unknown[],
+): Promise<T[]> {
+  const result: unknown = await entityManager.getConnection().execute(
+    query,
+    parameters,
+    'all',
+    entityManager.getTransactionContext(),
+  );
+  if (Array.isArray(result)) {
+    return result as T[];
+  }
+  if (typeof result === 'object' && result !== null && 'rows' in result && Array.isArray(result.rows)) {
+    return result.rows as T[];
+  }
+  throw new Error('Unexpected result shape from MikroORM raw SQL execution');
+}
+
+function toDate(value: Date | string): Date {
+  return value instanceof Date ? value : new Date(value);
 }

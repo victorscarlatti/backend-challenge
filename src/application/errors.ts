@@ -18,3 +18,17 @@ export class OptimisticWalletUpdateError extends Error {
     this.name = 'OptimisticWalletUpdateError';
   }
 }
+
+export class InboxPayloadMismatchError extends Error {
+  constructor(consumerName: string, messageId: string) {
+    super(`Inbox identity ${consumerName}/${messageId} was reused with a different payload`);
+    this.name = 'InboxPayloadMismatchError';
+  }
+}
+
+export class InvalidLedgerQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidLedgerQueryError';
+  }
+}

@@ -66,9 +66,9 @@ export class WagerTransaction {
     private _referenceTransactionId: string | undefined,
     private _failureCode: FailureCode | undefined,
     private _processedAtTimestamp: number | undefined,
-    private readonly referenceAttemptsCount: number,
-    private readonly nextReferenceAttemptAtTimestamp: number | undefined,
-    private readonly referenceExpiresAtTimestamp: number | undefined,
+    private referenceAttemptsCount: number,
+    private nextReferenceAttemptAtTimestamp: number | undefined,
+    private referenceExpiresAtTimestamp: number | undefined,
   ) { }
 
   static create(props: CreateWagerTransactionProps): WagerTransaction {
@@ -146,6 +146,19 @@ export class WagerTransaction {
     return this.referenceExpiresAtTimestamp === undefined
       ? undefined
       : new Date(this.referenceExpiresAtTimestamp);
+  }
+
+  recordReferenceAttempt(nextAttemptAt: Date | undefined): void {
+    if (this._status !== WagerTransactionStatus.PENDING_REFERENCE) {
+      throw new InvalidTransactionStateError(
+        `Cannot retry reference lookup for ${this._status} transaction`,
+      );
+    }
+    if (nextAttemptAt !== undefined) {
+      this.assertValidDate(nextAttemptAt);
+    }
+    this.referenceAttemptsCount += 1;
+    this.nextReferenceAttemptAtTimestamp = nextAttemptAt?.getTime();
   }
 
   markProcessed(referenceTransactionId: string | undefined, at: Date): void {

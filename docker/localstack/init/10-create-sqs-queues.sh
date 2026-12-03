@@ -2,7 +2,7 @@
 set -eu
 
 DLQ_URL="$(awslocal sqs create-queue \
-  --queue-name wager-transactions-dlq.fifo \
+  --queue-name wager-requests-dlq.fifo \
   --attributes '{"FifoQueue":"true","ContentBasedDeduplication":"false"}' \
   --query 'QueueUrl' \
   --output text)"
@@ -15,5 +15,9 @@ REDRIVE_POLICY="$(printf '{"deadLetterTargetArn":"%s","maxReceiveCount":"5"}' "$
 ESCAPED_REDRIVE_POLICY="$(printf '%s' "$REDRIVE_POLICY" | sed 's/"/\\"/g')"
 
 awslocal sqs create-queue \
-  --queue-name wager-transactions.fifo \
+  --queue-name wager-requests.fifo \
   --attributes "{\"FifoQueue\":\"true\",\"ContentBasedDeduplication\":\"false\",\"VisibilityTimeout\":\"30\",\"RedrivePolicy\":\"$ESCAPED_REDRIVE_POLICY\"}"
+
+awslocal sqs create-queue \
+  --queue-name wager-transactions.fifo \
+  --attributes '{"FifoQueue":"true","ContentBasedDeduplication":"false"}'

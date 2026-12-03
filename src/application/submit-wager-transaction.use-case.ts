@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EntityManager } from '@mikro-orm/core';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   WagerTransactionPendingReference,
   WagerTransactionProcessed,
@@ -9,6 +9,7 @@ import {
 } from '../domain/messaging/events';
 import { EventContext } from '../domain/messaging/integration-event';
 import { OutboxMessage } from '../domain/messaging/outbox-message';
+import { InboxMessage } from '../domain/messaging/inbox-message';
 import { Money, MoneyProps } from '../domain/money/money';
 import { FailureCode } from '../domain/failure-code';
 import { WagerRules } from '../domain/wagering/wager-rules';
@@ -22,8 +23,14 @@ import { WalletEntity } from '../infrastructure/persistence/entities/wallet.enti
 import { WalletLedgerEntryEntity } from '../infrastructure/persistence/entities/wallet-ledger-entry.entity';
 import { OutboxMessageEntity } from '../infrastructure/persistence/entities/outbox-message.entity';
 import { WagerTransactionEntity } from '../infrastructure/persistence/entities/wager-transaction.entity';
+import { InboxMessageEntity } from '../infrastructure/persistence/entities/inbox-message.entity';
+import { MetricsService } from '../infrastructure/observability/metrics.service';
 import { getDatabaseErrorDetails } from './database-errors';
-import { InvalidWagerSubmissionError, OptimisticWalletUpdateError } from './errors';
+import {
+  InboxPayloadMismatchError,
+  InvalidWagerSubmissionError,
+  OptimisticWalletUpdateError,
+} from './errors';
 
 interface WagerSubmission {
   providerId: string;
@@ -55,20 +62,63 @@ export interface WagerSubmissionResult {
   idempotentReplay: boolean;
 }
 
+export interface InboxDelivery {
+  consumerName: string;
+  messageId: string;
+  payloadHash: string;
+}
+
 export type SubmitWagerTransactionResult =
   | WagerSubmissionResult
-  | { type: 'IDEMPOTENCY_CONFLICT' };
+  | { type: 'IDEMPOTENCY_CONFLICT' }
+  | { type: 'INBOX_DUPLICATE' };
 
 @Injectable()
 export class SubmitWagerTransactionUseCase {
   constructor(
     @Inject(EntityManager)
     private readonly entityManager: EntityManager,
+    @Optional()
+    private readonly metrics?: MetricsService,
   ) { }
 
   async execute(
     idempotencyKey: string | undefined,
     body: unknown,
+    inboxDelivery?: InboxDelivery,
+  ): Promise<SubmitWagerTransactionResult> {
+    const startedAt = Date.now();
+    let statusLabel = 'ERROR';
+    try {
+      const result = await this.executeCore(idempotencyKey, body, inboxDelivery);
+      if ('type' in result) {
+        if (result.type === 'IDEMPOTENCY_CONFLICT') {
+          this.metrics?.increment('idempotency_conflicts_total');
+          statusLabel = 'IDEMPOTENCY_CONFLICT';
+        } else {
+          this.metrics?.increment('inbox_duplicates_total');
+          statusLabel = 'INBOX_DUPLICATE';
+        }
+      } else {
+        statusLabel = result.status;
+        if (result.idempotentReplay) {
+          this.metrics?.increment('idempotent_replays_total');
+        } else {
+          this.metrics?.increment('wager_transactions_total', { status: result.status });
+        }
+      }
+      return result;
+    } finally {
+      this.metrics?.observe('wager_processing_duration_ms', Date.now() - startedAt, {
+        status: statusLabel,
+      });
+    }
+  }
+
+  private async executeCore(
+    idempotencyKey: string | undefined,
+    body: unknown,
+    inboxDelivery?: InboxDelivery,
   ): Promise<SubmitWagerTransactionResult> {
     const key = validateIdempotencyKey(idempotencyKey);
     const submission = this.validate(body);
@@ -95,13 +145,45 @@ export class SubmitWagerTransactionUseCase {
 
     try {
       return await this.entityManager.transactional(async (em) => {
+        const inboxMessage = inboxDelivery
+          ? await receiveInboxMessage(em, inboxDelivery)
+          : undefined;
+        if (inboxDelivery && inboxMessage === null) {
+          return { type: 'INBOX_DUPLICATE' };
+        }
+        const complete = async (
+          result: SubmitWagerTransactionResult,
+        ): Promise<SubmitWagerTransactionResult> => {
+          if (inboxMessage) {
+            inboxMessage.markProcessed(new Date());
+            const markedRows = await queryRows<{ message_id: string }>(
+              em,
+              `UPDATE inbox_messages
+              SET processed_at = ?
+              WHERE consumer_name = ? AND message_id = ?
+              RETURNING message_id`,
+              [
+                inboxMessage.processedAt,
+                inboxMessage.consumerName,
+                inboxMessage.messageId,
+              ],
+            );
+            if (markedRows.length !== 1) {
+              throw new Error(
+                `Inbox message ${inboxMessage.consumerName}/${inboxMessage.messageId} disappeared`,
+              );
+            }
+          }
+          return result;
+        };
+
         const alreadyStored = await em.findOne(
           WagerTransactionEntity,
           { idempotencyKey: key },
           { populate: ['wallet', 'referenceTransaction'] },
         );
         if (alreadyStored) {
-          return replayResult(alreadyStored, payloadHash);
+          return complete(replayResult(alreadyStored, payloadHash));
         }
 
         // Check before INSERT because the schema's immediate wallet foreign keys reject unknown wallets.
@@ -113,57 +195,18 @@ export class SubmitWagerTransactionUseCase {
         const candidate = candidateRows[0];
         if (!candidate) {
           transaction.reject(FailureCode.WALLET_NOT_FOUND);
-          return rejectedWithoutWallet(transaction);
+          return complete(rejectedWithoutWallet(transaction));
         }
         if (candidate.player_id !== submission.playerId) {
           transaction.reject(FailureCode.WALLET_NOT_FOUND);
-          return rejectedWithoutWallet(transaction);
+          return complete(rejectedWithoutWallet(transaction));
         }
         if (candidate.currency.trim() !== submission.money.currency) {
           transaction.reject(FailureCode.CURRENCY_MISMATCH);
-          return rejectedWithoutWallet(transaction);
+          return complete(rejectedWithoutWallet(transaction));
         }
 
-        const insertRows = await queryRows<{ id: string }>(
-          em,
-          `INSERT INTO wager_transactions (
-            id, provider_id, external_transaction_id, idempotency_key, payload_hash,
-            wallet_id, player_id, round_id, game_id, kind, amount, currency, status,
-            reference_external_transaction_id, created_at, reference_attempts
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-          ON CONFLICT (idempotency_key) DO NOTHING
-          RETURNING id`,
-          [
-            transaction.id,
-            transaction.providerId,
-            transaction.externalTransactionId,
-            transaction.idempotencyKey,
-            transaction.payloadHash,
-            transaction.walletId,
-            transaction.playerId,
-            transaction.roundId,
-            transaction.gameId,
-            transaction.kind,
-            transaction.money.toString(),
-            transaction.money.currency,
-            transaction.status,
-            transaction.referenceExternalTransactionId ?? null,
-            transaction.createdAt,
-          ],
-        );
-
-        if (insertRows.length === 0) {
-          const existing = await em.findOne(
-            WagerTransactionEntity,
-            { idempotencyKey: key },
-            { populate: ['wallet', 'referenceTransaction'] },
-          );
-          if (!existing) {
-            throw new Error('Idempotency conflict row was not visible after INSERT conflict');
-          }
-          return replayResult(existing, payloadHash);
-        }
-
+        // Lock before INSERT: its wallet foreign key takes a key-share lock that can deadlock with FOR UPDATE upgrades.
         const lockedRows = await queryRows<WalletRow>(
           em,
           `SELECT id, player_id, balance::text AS balance, currency, version,
@@ -192,6 +235,47 @@ export class SubmitWagerTransactionUseCase {
         });
         const originalBalance = wallet.balance;
         const originalVersion = wallet.version;
+
+        const insertRows = await queryRows<{ id: string }>(
+          em,
+          `INSERT INTO wager_transactions (
+            id, provider_id, external_transaction_id, idempotency_key, payload_hash,
+            wallet_id, player_id, round_id, game_id, kind, amount, currency, status,
+            reference_external_transaction_id, created_at, reference_attempts
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+          ON CONFLICT DO NOTHING
+          RETURNING id`,
+          [
+            transaction.id,
+            transaction.providerId,
+            transaction.externalTransactionId,
+            transaction.idempotencyKey,
+            transaction.payloadHash,
+            transaction.walletId,
+            transaction.playerId,
+            transaction.roundId,
+            transaction.gameId,
+            transaction.kind,
+            transaction.money.toString(),
+            transaction.money.currency,
+            transaction.status,
+            transaction.referenceExternalTransactionId ?? null,
+            transaction.createdAt,
+          ],
+        );
+
+        if (insertRows.length === 0) {
+          const existing = await em.findOne(
+            WagerTransactionEntity,
+            { idempotencyKey: key },
+            { populate: ['wallet', 'referenceTransaction'] },
+          );
+          if (!existing) {
+            return complete({ type: 'IDEMPOTENCY_CONFLICT' });
+          }
+          return complete(replayResult(existing, payloadHash));
+        }
+
         const referenceEntity = submission.referenceExternalTransactionId === undefined
           ? null
           : await em.findOne(
@@ -320,7 +404,7 @@ export class SubmitWagerTransactionUseCase {
         }
 
         await em.flush();
-        return {
+        return complete({
           transactionId: transaction.id,
           status: transaction.status,
           balance: wallet.balance.toJSON(),
@@ -328,10 +412,13 @@ export class SubmitWagerTransactionUseCase {
             ? {}
             : { failureCode: transaction.failureCode }),
           idempotentReplay: false,
-        };
+        });
       });
     } catch (error) {
       const details = getDatabaseErrorDetails(error);
+      if (details.code === '40P01' || details.code === '55P03') {
+        this.metrics?.increment('lock_conflicts_total');
+      }
       if (
         details.code === '23505'
         && details.constraint === 'wager_transactions_provider_external_unique'
@@ -526,6 +613,48 @@ function replayResult(
     ...(transaction.failureCode === undefined ? {} : { failureCode: transaction.failureCode }),
     idempotentReplay: true,
   };
+}
+
+async function receiveInboxMessage(
+  em: EntityManager,
+  delivery: InboxDelivery,
+): Promise<InboxMessage | null> {
+  const inboxMessage = InboxMessage.receive({
+    messageId: delivery.messageId,
+    consumerName: delivery.consumerName,
+    payloadHash: delivery.payloadHash,
+  });
+  const inserted = await queryRows<{ message_id: string }>(
+    em,
+    `INSERT INTO inbox_messages (consumer_name, message_id, payload_hash, received_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT (consumer_name, message_id) DO NOTHING
+    RETURNING message_id`,
+    [
+      inboxMessage.consumerName,
+      inboxMessage.messageId,
+      inboxMessage.payloadHash,
+      inboxMessage.receivedAt,
+    ],
+  );
+  if (inserted.length > 0) {
+    return inboxMessage;
+  }
+
+  const existing = await em.findOne(InboxMessageEntity, {
+    consumerName: delivery.consumerName,
+    messageId: delivery.messageId,
+  });
+  if (!existing) {
+    throw new Error(
+      `Inbox conflict row ${delivery.consumerName}/${delivery.messageId} could not be loaded`,
+    );
+  }
+  if (existing.payloadHash !== delivery.payloadHash) {
+    throw new InboxPayloadMismatchError(delivery.consumerName, delivery.messageId);
+  }
+  const restored = existing.toDomain();
+  return restored.isProcessed() ? null : restored;
 }
 
 function rejectedWithoutWallet(transaction: WagerTransaction): WagerSubmissionResult {
