@@ -19,18 +19,21 @@ Não esperamos perfeição — esperamos raciocínio claro, código limpo e deci
 
 ### Executar a infraestrutura e a aplicação
 
+Inicie PostgreSQL/LocalStack e aplique as migrations antes de iniciar a aplicação:
+
 ```bash
-docker compose up --build
+docker compose up -d postgres localstack
+bun install
+bun run migration:up
+bun run start:dev
 ```
 
-Esse comando inicia o PostgreSQL, o LocalStack com as filas SQS FIFO e a aplicação NestJS, que escuta em `http://localhost:3000`. Os endpoints serão adicionados nas próximas etapas.
-
-Para executar a aplicação fora do Docker durante o desenvolvimento:
+Para executar todos os serviços em containers, aplique as migrations no host e então inicie o Compose:
 
 ```bash
-bun install
 docker compose up -d postgres localstack
-bun run start:dev
+bun run migration:up
+docker compose up --build app
 ```
 
 Comandos de validação:
@@ -41,9 +44,15 @@ bun run build
 bun test
 ```
 
+O teste concorrente de integração usa PostgreSQL real. Com o serviço `postgres` em execução, habilite-o com:
+
+```bash
+RUN_POSTGRES_INTEGRATION=1 bun test
+```
+
 Copie `.env.example` para `.env` para personalizar as portas e credenciais locais. Para parar os serviços, use `docker compose down`; para também remover os dados persistidos dos containers, use `docker compose down -v`.
 
-Este scaffold ainda não contém regras de negócio nem migrations de domínio. Elas serão adicionadas nas próximas etapas.
+As rotas implementadas incluem `POST /wallets`, `GET /wallets/:id`, `POST /wagering/transactions` e `GET /wagering/transactions/:id`.
 
 ---
 

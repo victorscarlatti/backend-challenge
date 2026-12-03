@@ -67,6 +67,9 @@ export class WagerTransactionEntity {
   @Property({ type: 'string', length: 64, nullable: true, fieldName: 'failure_code' })
   failureCode: FailureCode | null = null;
 
+  @Property({ columnType: 'numeric(19,2)', nullable: true, fieldName: 'balance_after' })
+  balanceAfterAmount: string | null = null;
+
   @Property({ type: 'Date', columnType: 'timestamptz' })
   createdAt!: Date;
 
@@ -120,6 +123,7 @@ export class WagerTransactionEntity {
     entity.referenceExternalTransactionId = transaction.referenceExternalTransactionId ?? null;
     entity.referenceTransaction = referenceTransaction;
     entity.failureCode = transaction.failureCode ?? null;
+    entity.balanceAfterAmount = null;
     entity.createdAt = transaction.createdAt;
     entity.processedAt = transaction.processedAt ?? null;
     entity.referenceAttempts = transaction.referenceAttempts;
