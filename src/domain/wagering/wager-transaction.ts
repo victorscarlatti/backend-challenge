@@ -255,6 +255,9 @@ export class WagerTransaction {
         throw new InvalidWagerTransactionError(`${name} is required`);
       }
     }
+    if (!props.money.isPositive()) {
+      throw new InvalidWagerTransactionError('Transaction amount must be greater than zero');
+    }
     if (!Object.values(WagerTransactionKind).includes(props.kind)) {
       throw new InvalidWagerTransactionError('Transaction kind is invalid');
     }
