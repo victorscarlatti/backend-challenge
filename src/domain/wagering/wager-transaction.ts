@@ -63,7 +63,7 @@ export class WagerTransaction {
     private _referenceTransactionId: string | undefined,
     private _failureCode: FailureCode | undefined,
     private _processedAtTimestamp: number | undefined,
-  ) {}
+  ) { }
 
   static create(props: CreateWagerTransactionProps): WagerTransaction {
     if (props.kind === WagerTransactionKind.OPENING) {
@@ -246,6 +246,10 @@ export class WagerTransaction {
       ['roundId', props.roundId],
       ['gameId', props.gameId],
     ];
+    if (!props.money.isPositive()) {
+      throw new InvalidWagerTransactionError('Transaction amount must be greater than zero');
+    }
+
     for (const [name, value] of requiredFields) {
       if (typeof value !== 'string' || value.trim().length === 0) {
         throw new InvalidWagerTransactionError(`${name} is required`);

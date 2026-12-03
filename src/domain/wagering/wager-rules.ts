@@ -6,6 +6,11 @@ import { LedgerDirection, WalletLedgerEntry } from '../wallet/wallet-ledger-entr
 import { InvalidTransactionStateError } from './errors';
 import { WagerTransaction, WagerTransactionKind, WagerTransactionStatus } from './wager-transaction';
 
+const REVERSAL_KINDS: readonly WagerTransactionKind[] = [
+  WagerTransactionKind.REFUND,
+  WagerTransactionKind.ROLLBACK,
+];
+
 export interface ApplyWagerOptions {
   ledgerEntryId: string;
   at?: Date;
@@ -41,6 +46,17 @@ export class WagerRules {
       return { status: WagerTransactionStatus.PENDING_REFERENCE };
     }
 
+    if (
+      options.reference
+      && (options.reference.status === WagerTransactionStatus.PENDING
+        || options.reference.status === WagerTransactionStatus.PENDING_REFERENCE)
+    ) {
+      if (transaction.status === WagerTransactionStatus.PENDING) {
+        transaction.markPendingReference();
+      }
+      return { status: WagerTransactionStatus.PENDING_REFERENCE };
+    }
+
     const referenceFailure = this.validateReference(transaction, options.reference);
     if (referenceFailure) {
       return this.reject(transaction, referenceFailure);
@@ -49,7 +65,7 @@ export class WagerRules {
     if (
       options.reference
       && transaction.requiresReference()
-      && options.reversedKinds?.includes(transaction.kind)
+      && options.reversedKinds?.some((kind) => REVERSAL_KINDS.includes(kind))
     ) {
       return this.reject(transaction, FailureCode.REFERENCE_ALREADY_REVERSED);
     }
@@ -119,9 +135,11 @@ export class WagerRules {
     if (transaction.money.currency !== reference.money.currency) {
       return FailureCode.CURRENCY_MISMATCH;
     }
+    if (reference.status !== WagerTransactionStatus.PROCESSED) {
+      return FailureCode.REFERENCE_NOT_PROCESSED;
+    }
     if (
-      reference.status !== WagerTransactionStatus.PROCESSED
-      || transaction.referenceExternalTransactionId !== reference.externalTransactionId
+      transaction.referenceExternalTransactionId !== reference.externalTransactionId
       || transaction.providerId !== reference.providerId
       || transaction.playerId !== reference.playerId
       || transaction.walletId !== reference.walletId

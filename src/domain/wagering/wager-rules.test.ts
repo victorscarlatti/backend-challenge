@@ -234,22 +234,37 @@ describe('WagerRules reference validation', () => {
     });
   });
 
-  test('rejects mismatched reference external id and unprocessed references', () => {
+    test('rejects a reference whose external id does not match', () => {
     const reference = processedReference(Kind.BET);
     const mismatchedId = wager(Kind.REFUND, { referenceExternalTransactionId: 'other-id' });
     expect(apply(mismatchedId, wallet(), { reference })).toEqual({
       status: Status.REJECTED,
       failureCode: FailureCode.REFERENCE_MISMATCH,
     });
+  });
 
-    const unprocessed = wager(Kind.BET, { id: 'unprocessed' });
+  test('keeps a reversal pending while its reference is still pending', () => {
+    const pendingRef = wager(Kind.BET, { id: 'pending-ref' });
     const refund = wager(Kind.REFUND, {
-      id: 'refund',
-      referenceExternalTransactionId: unprocessed.externalTransactionId,
+      id: 'refund-on-pending',
+      referenceExternalTransactionId: pendingRef.externalTransactionId,
     });
-    expect(apply(refund, wallet(), { reference: unprocessed })).toEqual({
+    expect(apply(refund, wallet(), { reference: pendingRef })).toEqual({
+      status: Status.PENDING_REFERENCE,
+    });
+    expect(refund.status).toBe(Status.PENDING_REFERENCE);
+  });
+
+  test('rejects a reversal whose reference was rejected', () => {
+    const rejectedRef = wager(Kind.BET, { id: 'rejected-ref' });
+    rejectedRef.reject(FailureCode.INSUFFICIENT_FUNDS);
+    const refund = wager(Kind.REFUND, {
+      id: 'refund-on-rejected',
+      referenceExternalTransactionId: rejectedRef.externalTransactionId,
+    });
+    expect(apply(refund, wallet(), { reference: rejectedRef })).toEqual({
       status: Status.REJECTED,
-      failureCode: FailureCode.REFERENCE_MISMATCH,
+      failureCode: FailureCode.REFERENCE_NOT_PROCESSED,
     });
   });
 
